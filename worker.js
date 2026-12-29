@@ -404,15 +404,15 @@ function teamSimilarity(a, b) {
   }
   return inter / Math.max(A.length, B.length);
 }
-function matchMoviMatch(board, m, nowMs) {
+function matchMoviDiag(board, m, nowMs) {
   const rows = ((board && board.matches) || []).filter((x) => x && x.in_play !== false &&
     (!x.sport || x.sport === "soccer"));
-  // ora de start BSD daca exista; altfel estimata din minut (aprox, pauza inclusa)
   let kickMs = m.kickoff ? Date.parse(m.kickoff) : NaN;
   if (!Number.isFinite(kickMs)) kickMs = nowMs - ((m.minute || 0) + 15) * 60000;
-  const scored = [];
+  const scored = []; let best = null;
   for (const x of rows) {
     const sh = teamSimilarity(m.home, x.home), sa = teamSimilarity(m.away, x.away);
+    if (!best || sh + sa > best.sh + best.sa) best = { home: x.home, away: x.away, sh, sa };
     if (sh < 0.6 || sa < 0.6) continue;
     const ko = x.kickoff_utc ? Date.parse(x.kickoff_utc) : NaN;
     const koDiffMin = Number.isFinite(ko) ? Math.abs(ko - kickMs) / 60000 : null;
@@ -420,53 +420,86 @@ function matchMoviMatch(board, m, nowMs) {
     scored.push({ match: x, score: sh + sa, sh, sa, koDiffMin });
   }
   scored.sort((a, b) => b.score - a.score);
-  if (!scored.length) return null;
-  // potrivire nesigura: al doilea candidat aproape la fel de bun = nu arbitram
-  if (scored.length > 1 && scored[0].score - scored[1].score < 0.25) return null;
-  return scored[0];
+  const diag = { boardCount: rows.length, best };
+  if (!scored.length) return { found: null, code: "match_not_found", diag };
+  if (scored.length > 1 && scored[0].score - scored[1].score < 0.25)
+    return { found: null, code: "ambiguous", diag: { ...diag,
+      candidates: scored.slice(0, 3).map((c) => c.match.home + " – " + c.match.away) } };
+  return { found: scored[0], code: "ok", diag };
 }
-function moviQuoteFor(match, pick, m) {
-  const quotes = (match.quotes || []).filter((q) => q && !q.suspended &&
-    num(q.odds_dec) > 1 && q.phase !== "prematch" &&
-    !(match.group_status && match.group_status[String(q.group_id)] &&
-      match.group_status[String(q.group_id)].stale));
+function matchMoviMatch(board, m, nowMs) { return matchMoviDiag(board, m, nowMs).found; }
+// Parsare toleranta + diagnostic. Masuratoare 29.12.2026 20:57: Penafiel–
+// Amarante Peste 2,5 a iesit „piata/linia lipsa”, desi mesajul acela apare
+// doar dupa ce meciul a fost gasit si scorul a coincis — deci meciul ERA la
+// MoviOdds, dar cota nu a fost recunoscuta sau era blocata (suspendata la
+// pauza min 45, stale, sau doar rand pre-meci). Documentatia: gratuitul
+// include totalul in liniile principale; grupurile de total documentate:
+// Goals Over/Under, Alternative Total Goals, Match Goals, Goal Line;
+// side "O"/"U" sau "Over"/"Under", line ca string "2.5".
+function moviQuoteDiag(match, pick, m) {
+  const all = (match.quotes || []).filter((q) => q && num(q.odds_dec) > 1);
   const g = (q) => String(q.group_name || "").toLowerCase().trim();
   const label = (q) => String(q.label || "").trim();
-  const lineEq = (q) => num(q.line) !== null && Math.abs(num(q.line) - pick.line) < 0.01;
+  const groups = [...new Set(all.map((q) => q.group_name || "(fara nume)"))].slice(0, 15);
   const sideOU = (q) => {
-    const sd = String(q.side || "").toLowerCase();
-    if (sd === "over" || sd === "o") return "over";
-    if (sd === "under" || sd === "u") return "under";
+    const sd = String(q.side || "").toLowerCase().trim();
+    if (["over", "o", "peste", "+"].includes(sd)) return "over";
+    if (["under", "u", "sub", "-"].includes(sd)) return "under";
     const lb = label(q).toLowerCase();
-    if (lb.startsWith("over")) return "over";
-    if (lb.startsWith("under")) return "under";
+    if (/^(over|peste)\b/.test(lb)) return "over";
+    if (/^(under|sub)\b/.test(lb)) return "under";
     return null;
   };
-  const labelLine = (q) => { const mm = label(q).match(/(\d+(?:\.\d+)?)\s*$/); return mm ? num(mm[1]) : null; };
-  let found = null;
-  if (pick.type === "1x2") {
-    found = quotes.find((q) => /^(full time result|match result|result|1x2|match lines?)$/.test(g(q)) &&
-      (pick.side === "draw" ? /^(draw|x|egal)$/i.test(label(q))
-        : teamSimilarity(label(q), pick.side === "home" ? m.home : m.away) >= 0.6 ||
-          label(q).toLowerCase() === (pick.side === "home" ? "home" : "away") ||
-          label(q) === (pick.side === "home" ? "1" : "2")));
-  } else if (pick.type === "ou") {
-    found = quotes.find((q) => /^(goals over\/under|match goals|total goals|alternative total goals|goal line)$/.test(g(q)) &&
-      sideOU(q) === pick.side && (lineEq(q) || labelLine(q) === pick.line));
-  } else if (pick.type === "gg") {
-    found = quotes.find((q) => g(q) === "both teams to score" &&
-      label(q).toLowerCase() === (pick.side === "yes" ? "yes" : "no"));
-  } else if (pick.type === "ah" && pick.line === 0) {
-    found = quotes.find((q) => g(q) === "draw no bet" &&
-      (teamSimilarity(label(q), pick.side === "home" ? m.home : m.away) >= 0.6 ||
-       label(q).toLowerCase() === (pick.side === "home" ? "home" : "away")));
-  } else if (pick.type === "corners") {
-    found = quotes.find((q) => /^(total corners|corners|corners over\/under)$/.test(g(q)) &&
-      sideOU(q) === pick.side && (lineEq(q) || labelLine(q) === pick.line));
-  }
-  // htgoal si alte piete: MoviOdds gratuit nu le garanteaza -> neverificat
-  return found ? num(found.odds_dec) : null;
+  const quoteLine = (q) => {
+    for (const v of [q.line, q.handicap]) { const n = num(String(v ?? "").replace(",", ".")); if (n !== null) return n; }
+    const mm = label(q).match(/(\d+(?:[.,]\d+)?)\s*$/);
+    return mm ? num(mm[1].replace(",", ".")) : null;
+  };
+  const isHalf = (q) => /half|1st|first|repriza/.test(g(q));
+  const marketOf = (q) => {
+    const gn = g(q);
+    if (/corner/.test(gn)) return isHalf(q) ? "corners_half" : "corners";
+    if (/both teams|ambele|btts/.test(gn)) return "gg";
+    if (/draw no bet|\bdnb\b/.test(gn)) return "dnb";
+    if (/double chance|sansa dubla/.test(gn)) return "dc";
+    if (/team total|total.*team|echipa/.test(gn)) return "team_total";
+    if (/(goal|total|over\/under)/.test(gn) && !isHalf(q)) return "ou";
+    if (/(result|match lines?|money ?line|winner|1x2|to win)/.test(gn) && !isHalf(q)) return "1x2";
+    return "other";
+  };
+  const wantMarket = pick.type === "ah" && pick.line === 0 ? "dnb" : pick.type;
+  const inMarket = all.filter((q) => marketOf(q) === wantMarket);
+  const diag = { groups, marketQuotes: inMarket.length };
+  if (!inMarket.length) return { odds: null, code: "market_missing", diag };
+  const sideOk = (q) => {
+    if (wantMarket === "ou" || wantMarket === "corners") return sideOU(q) === pick.side;
+    if (wantMarket === "gg") return /^(yes|da)$/i.test(label(q)) === (pick.side === "yes") &&
+      /^(yes|no|da|nu)$/i.test(label(q));
+    const team = pick.side === "home" ? m.home : m.away;
+    if (pick.side === "draw") return /^(draw|x|egal)$/i.test(label(q));
+    return teamSimilarity(label(q), team) >= 0.6 ||
+      label(q).toLowerCase() === (pick.side === "home" ? "home" : "away") ||
+      label(q) === (pick.side === "home" ? "1" : "2") ||
+      String(q.side || "").toLowerCase() === (pick.side === "home" ? "h" : "a");
+  };
+  const lineOk = (q) => pick.line === null || pick.line === undefined || pick.type === "ah" ||
+    (quoteLine(q) !== null && Math.abs(quoteLine(q) - pick.line) < 0.01);
+  diag.lines = [...new Set(inMarket.map(quoteLine).filter((x) => x !== null))].sort((a, b) => a - b);
+  const cands = inMarket.filter((q) => sideOk(q) && lineOk(q));
+  if (!cands.length) return { odds: null, code: "line_missing", diag };
+  const blocked = (q) => q.phase === "prematch" ? "prematch_only"
+    : q.suspended ? "suspended"
+    : (match.group_status && match.group_status[String(q.group_id)] &&
+       match.group_status[String(q.group_id)].stale) ? "stale" : null;
+  diag.blocked = [...new Set(cands.map(blocked).filter(Boolean))];
+  const usable = cands.filter((q) => !blocked(q));
+  if (!usable.length) return { odds: null, code: diag.blocked[0] || "suspended", diag };
+  // prefera randul inplay explicit
+  usable.sort((a, b) => (b.phase === "inplay") - (a.phase === "inplay"));
+  return { odds: num(usable[0].odds_dec), code: "ok",
+    diag: { ...diag, group: usable[0].group_name || null, phase: usable[0].phase || null } };
 }
+function moviQuoteFor(match, pick, m) { return moviQuoteDiag(match, pick, m).odds; }
 function arbitruVerdict(bsdOdds, moviOdds) {
   if (!moviOdds) return { status: "unverified", reason: "piata lipsa la MoviOdds" };
   const ratio = bsdOdds / moviOdds;
@@ -511,20 +544,37 @@ async function arbitrate(env, st, m, pick, state, nowMs, cache) {
   const budget = moviBudgetState(st, nowMs);
   const done = (v) => { budget[v.status] = (budget[v.status] || 0) + 1; return v; };
   if (!env.MOVIODDS_API_KEY || !String(env.MOVIODDS_API_KEY).trim())
-    return done({ status: "unverified", reason: "arbitru inactiv (fara secret MOVIODDS_API_KEY)" });
+    return done({ status: "unverified", code: "inactive",
+      reason: "arbitru inactiv (fara secret MOVIODDS_API_KEY)" });
   await fetchMoviBoard(env, st, nowMs, cache);
-  if (!cache.board) return done({ status: "unverified", reason: cache.reason || "MoviOdds indisponibil" });
-  const found = matchMoviMatch(cache.board, m, nowMs);
-  if (!found) return done({ status: "unverified", reason: "meci negasit/potrivire nesigura la MoviOdds" });
-  const mm = found.match;
+  if (!cache.board) return done({ status: "unverified", code: "unavailable",
+    reason: cache.reason || "MoviOdds indisponibil" });
+  const md = matchMoviDiag(cache.board, m, nowMs);
+  if (!md.found) return done({ status: "unverified", code: md.code, diag: md.diag,
+    reason: md.code === "ambiguous" ? "potrivire ambigua la MoviOdds"
+      : "meci negasit la MoviOdds (" + md.diag.boardCount + " meciuri live pe tabla)" });
+  const mm = md.found.match;
   const scoreM = /^(\d+)-(\d+)$/.exec(String(mm.score || "").trim());
   if (scoreM && (+scoreM[1] !== state.h || +scoreM[2] !== state.a))
-    return done({ status: "rejected", moviMatch: mm.home + " – " + mm.away,
+    return done({ status: "rejected", code: "score_mismatch", moviMatch: mm.home + " – " + mm.away,
       reason: "scor diferit BSD " + state.h + "-" + state.a + " vs MoviOdds " + mm.score });
-  const moviOdds = moviQuoteFor(mm, pick, m);
-  const v = arbitruVerdict(pick.odds, moviOdds);
+  const qd = moviQuoteDiag(mm, pick, m);
+  const v = arbitruVerdict(pick.odds, qd.odds);
   v.moviMatch = mm.home + " – " + mm.away;
-  if (v.status === "unverified") v.reason = "piata/linia lipsa la MoviOdds (linii principale gratuite)";
+  v.code = qd.code; v.diag = qd.diag;
+  if (v.status === "unverified") {
+    const lineTxt = pick.line !== null && pick.line !== undefined
+      ? String(pick.line).replace(".", ",") : "";
+    v.reason = {
+      market_missing: "meci gasit la MoviOdds, piata lipsa (grupuri: " +
+        (qd.diag.groups.slice(0, 6).join(", ") || "niciunul") + ")",
+      line_missing: "meci gasit la MoviOdds, linia " + lineTxt + " lipsa (linii: " +
+        (qd.diag.lines.map((x) => String(x).replace(".", ",")).join("/") || "niciuna") + ")",
+      suspended: "linia exista la MoviOdds dar e suspendata acum",
+      stale: "linia exista la MoviOdds dar e stale (neconfirmata de 30+ min)",
+      prematch_only: "doar cota pre-meci la MoviOdds, fara linie live",
+    }[qd.code] || "piata/linia lipsa la MoviOdds";
+  }
   return done(v);
 }
 
@@ -830,7 +880,8 @@ async function runOnce(env, nowMs, opts) {
         st.arbitruLog.push({ t: nowMs, dayRO: day, home: m.home, away: m.away, label: pick.label,
           bsdOdds: pick.odds, moviOdds: pick.arbitru.moviOdds ?? null,
           ratio: pick.arbitru.ratio ?? null, impliedDiffPp: pick.arbitru.impliedDiffPp ?? null,
-          reason: pick.arbitru.reason, moviMatch: pick.arbitru.moviMatch || null,
+          reason: pick.arbitru.reason, code: pick.arbitru.code || null,
+          diag: pick.arbitru.diag || null, moviMatch: pick.arbitru.moviMatch || null,
           minute: state.minute, score: state.h + "-" + state.a });
         if (st.arbitruLog.length > 100) st.arbitruLog = st.arbitruLog.slice(-100);
         summary.arbitruRejected = (summary.arbitruRejected || 0) + 1;
@@ -839,6 +890,15 @@ async function runOnce(env, nowMs, opts) {
       const ok = await sendTelegram(env, alertText(m, pick, state, nowMs));
       if (!ok) { summary.errors.push("Telegram a esuat la " + m.home + " – " + m.away + " (reincercam)"); continue; }
       st.notified[dedupKey] = { t: nowMs };
+      if (pick.arbitru && pick.arbitru.status === "unverified") {
+        st.arbitruLog = st.arbitruLog || [];
+        st.arbitruLog.push({ t: nowMs, dayRO: day, home: m.home, away: m.away, label: pick.label,
+          status: "unverified", bsdOdds: pick.odds, moviOdds: null,
+          reason: pick.arbitru.reason, code: pick.arbitru.code || null,
+          diag: pick.arbitru.diag || null, moviMatch: pick.arbitru.moviMatch || null,
+          minute: state.minute, score: state.h + "-" + state.a });
+        if (st.arbitruLog.length > 100) st.arbitruLog = st.arbitruLog.slice(-100);
+      }
       st.totalNotified++;
       st.log.push({ seq: st.totalNotified, t: nowMs, dayRO: day, eventId: m.id,
         home: m.home, away: m.away, competition: m.competition, type: pick.type, side: pick.side,
@@ -850,6 +910,8 @@ async function runOnce(env, nowMs, opts) {
         moviStatus: pick.arbitru ? pick.arbitru.status : null,
         moviOdds: pick.arbitru && pick.arbitru.moviOdds ? pick.arbitru.moviOdds : null,
         moviReason: pick.arbitru && pick.arbitru.reason ? pick.arbitru.reason : null,
+        moviCode: pick.arbitru ? pick.arbitru.code || null : null,
+        moviDiag: pick.arbitru ? pick.arbitru.diag || null : null,
         settle: pick.settle, result: null, profit: null });
       if (st.log.length > LOG_MAX) {
         const reportedUpTo = st.lastBlockReported * BLOCK_SIZE;
@@ -987,5 +1049,5 @@ export { runOnce, priorLambdas, liveLambdas, momentumValue, applyMomentum, calib
   passesGates, pickPrincipal, mature, alertText, settleEntry, summarize, blockDue,
   blockReportText, dailyDue, dailyReportTexts, reportText, marketsFromLambdas, devig,
   timePlayed, MOMENTUM_MAX_EFFECT, BSD_DAY_BRAKE,
-  normTeamTokens, teamSimilarity, matchMoviMatch, moviQuoteFor, arbitruVerdict,
+  normTeamTokens, teamSimilarity, matchMoviMatch, matchMoviDiag, moviQuoteFor, moviQuoteDiag, arbitruVerdict,
   moviBudgetState, fetchMoviBoard, arbitrate, MOVI_MONTH_BRAKE };
