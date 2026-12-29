@@ -626,6 +626,64 @@ async function loadState(env) {
 }
 async function saveState(env, st) { await env.STATE.put("state", JSON.stringify(st)); }
 
+// ---------- dedup alarme (reparatie 29.12.2026) ----------
+// Bug: Forest Green-Solihull „Peste 3,5” trimisa de 4 ori (22:03-22:06), dar
+// jurnalul avea o singura inregistrare. Cauza: marcajul de dedup traia doar
+// in cheia mare „state”, scrisa abia la finalul rularii; KV e eventually
+// consistent, deci rularea din minutul urmator citea starea veche, fara
+// marcaj, si retrimitea, suprascriind jurnalul din snapshotul vechi.
+// Reparatie in straturi:
+//  1. cheie KV separata per alarma (sent:<dedupKey>), REVENDICATA inainte de
+//     trimiterea Telegram (fail-closed: daca revendicarea esueaza, nu trimitem);
+//     la esec Telegram revendicarea se sterge, ca alarma sa poata pleca mai tarziu;
+//  2. cache in memorie pe izolatul Worker (prinde rulari consecutive/suprapuse
+//     pe acelasi izolat chiar daca KV inca nu a propagat scrierea);
+//  3. starea principala salvata imediat dupa fiecare trimitere, nu la final;
+//  4. dedup verificat si in jurnal (st.log), nu doar in st.notified.
+// Limita cinstita: KV nu ofera consistenta tare; doua rulari paralele pe
+// izolate diferite, in aceeasi secunda, pot inca trece ambele de verificare.
+// Consistenta tare ar cere Durable Objects (instalare mai complicata).
+const SENT_CACHE = new Map(); // dedupKey -> {t, rejected?, pending?}
+const SENT_TTL_SEC = 48 * 3600;
+function dedupKeyFor(eventId, pick) {
+  return "bsd:" + eventId + "|" + pick.type + "|" + pick.side + "|" + (pick.line ?? "");
+}
+function sentKvKey(dedupKey) { return "sent:" + dedupKey; }
+async function sentMark(env, dedupKey) {
+  const cached = SENT_CACHE.get(dedupKey);
+  if (cached) return cached;
+  const raw = await env.STATE.get(sentKvKey(dedupKey)); // eroare = fail-closed (prinsa per meci)
+  if (!raw) return null;
+  let mark; try { mark = JSON.parse(raw); } catch (e) { mark = { t: 0 }; }
+  SENT_CACHE.set(dedupKey, mark);
+  return mark;
+}
+async function claimSent(env, dedupKey, mark) {
+  SENT_CACHE.set(dedupKey, mark);
+  await env.STATE.put(sentKvKey(dedupKey), JSON.stringify(mark), { expirationTtl: SENT_TTL_SEC });
+}
+async function releaseSent(env, dedupKey) {
+  SENT_CACHE.delete(dedupKey);
+  try { await env.STATE.delete(sentKvKey(dedupKey)); } catch (e) { /* expira singura */ }
+}
+function pruneSentCache(nowMs) {
+  for (const [k, v] of SENT_CACHE) if (nowMs - (v.t || 0) > SENT_TTL_SEC * 1000) SENT_CACHE.delete(k);
+}
+// Alarmele deja trimise pe un meci, din notified + jurnal (jurnalul supravietuieste
+// curatarii notified si e a doua sursa de adevar pentru regula max 2/meci).
+function sentForMatch(st, eventId) {
+  const key = "bsd:" + eventId;
+  const byKey = new Map();
+  for (const [k, v] of Object.entries(st.notified || {}))
+    if (k.startsWith(key + "|") && !v.rejected) byKey.set(k, { key: k, type: k.split("|")[1], t: v.t });
+  for (const e of st.log || []) {
+    if (String(e.eventId) !== String(eventId)) continue;
+    const k = dedupKeyFor(e.eventId, e);
+    if (!byKey.has(k)) byKey.set(k, { key: k, type: e.type, t: e.t });
+  }
+  return [...byKey.values()];
+}
+
 // ---------- decontare ----------
 function settleEntry(entry, info, incidents, cornersTotal) {
   if (!info || info.status !== "finished") return null;
@@ -671,7 +729,7 @@ function ensureSeq(st) {
   return st;
 }
 function blockDue(st, nowMs) {
-  ensureSeq(st);
+  ensureSeq(st); pruneSentCache(nowMs);
   const block = st.lastBlockReported + 1;
   const start = (block - 1) * BLOCK_SIZE + 1, end = block * BLOCK_SIZE;
   if (st.totalNotified < end) return null;
@@ -849,15 +907,15 @@ async function runOnce(env, nowMs, opts) {
       const markets = parseBsdOdds(oddsData.results || oddsData.odds || []);
       const pick = pickPrincipal(attachOdds(cands, markets, state, nowMs));
       if (!pick) continue;
-      const key = "bsd:" + m.id;
-      const dedupKey = key + "|" + pick.type + "|" + pick.side + "|" + (pick.line ?? "");
+      const dedupKey = dedupKeyFor(m.id, pick);
       if (st.notified[dedupKey]) continue;
-      const perMatch = Object.entries(st.notified).filter(([k, v]) => k.startsWith(key + "|") && !v.rejected);
+      if (await sentMark(env, dedupKey)) continue; // cheie separata + cache, nu doar starea mare
+      const perMatch = sentForMatch(st, m.id);
+      if (perMatch.some((x) => x.key === dedupKey)) continue; // aceeasi selectie, niciodata de doua ori
       if (perMatch.length >= MAX_NOTIF_PER_MATCH) continue;
       if (perMatch.length === 1) {
-        const [pk, pv] = perMatch[0];
-        if (nowMs - pv.t < 20 * 60000) continue;
-        if (pk.split("|")[1] === pick.type) continue;
+        if (nowMs - perMatch[0].t < 20 * 60000) continue;
+        if (perMatch[0].type === pick.type) continue;
       }
       if (opts.dryRun) {
         summary.dryPicks = summary.dryPicks || [];
@@ -876,6 +934,8 @@ async function runOnce(env, nowMs, opts) {
       }
       if (pick.arbitru.status === "rejected") {
         st.notified[dedupKey] = { t: nowMs, rejected: true }; // nu re-verificam in fiecare minut
+        try { await claimSent(env, dedupKey, { t: nowMs, rejected: true }); }
+        catch (e) { summary.errors.push("dedup respins nesalvat " + m.home + ": " + e.message); }
         st.arbitruLog = st.arbitruLog || [];
         st.arbitruLog.push({ t: nowMs, dayRO: day, home: m.home, away: m.away, label: pick.label,
           bsdOdds: pick.odds, moviOdds: pick.arbitru.moviOdds ?? null,
@@ -885,10 +945,20 @@ async function runOnce(env, nowMs, opts) {
           minute: state.minute, score: state.h + "-" + state.a });
         if (st.arbitruLog.length > 100) st.arbitruLog = st.arbitruLog.slice(-100);
         summary.arbitruRejected = (summary.arbitruRejected || 0) + 1;
+        try { await saveState(env, st); } catch (e) { /* cheia sent: protejeaza dedup-ul */ }
         continue;
       }
+      // Revendicare INAINTE de trimitere: daca scrierea dedup esueaza, nu
+      // trimitem (fail-closed anti-duplicat). Re-verificam chiar inainte,
+      // pentru rulari suprapuse care au trecut de prima verificare.
+      if (await sentMark(env, dedupKey)) continue;
+      await claimSent(env, dedupKey, { t: nowMs, pending: true });
       const ok = await sendTelegram(env, alertText(m, pick, state, nowMs));
-      if (!ok) { summary.errors.push("Telegram a esuat la " + m.home + " – " + m.away + " (reincercam)"); continue; }
+      if (!ok) {
+        await releaseSent(env, dedupKey); // eliberam, ca alarma sa poata pleca la rularea urmatoare
+        summary.errors.push("Telegram a esuat la " + m.home + " – " + m.away + " (reincercam)"); continue;
+      }
+      try { await claimSent(env, dedupKey, { t: nowMs }); } catch (e) { /* cache-ul in memorie ramane */ }
       st.notified[dedupKey] = { t: nowMs };
       if (pick.arbitru && pick.arbitru.status === "unverified") {
         st.arbitruLog = st.arbitruLog || [];
@@ -919,6 +989,10 @@ async function runOnce(env, nowMs, opts) {
         st.log = st.log.filter((e) => excess <= 0 || e.seq > reportedUpTo || (excess--, false));
       }
       notifSent++; summary.notified++; dirty = true;
+      // Salvare imediata, nu la finalul rularii: daca rularea moare dupa
+      // trimitere, jurnalul si marcajul raman persistate.
+      try { await saveState(env, st); }
+      catch (e) { summary.errors.push("stare nesalvata dupa trimitere " + m.home + ": " + e.message); }
     } catch (e) { summary.errors.push("meci " + m.home + ": " + e.message); }
   }
   // decontare + calibrare
@@ -1050,4 +1124,5 @@ export { runOnce, priorLambdas, liveLambdas, momentumValue, applyMomentum, calib
   blockReportText, dailyDue, dailyReportTexts, reportText, marketsFromLambdas, devig,
   timePlayed, MOMENTUM_MAX_EFFECT, BSD_DAY_BRAKE,
   normTeamTokens, teamSimilarity, matchMoviMatch, matchMoviDiag, moviQuoteFor, moviQuoteDiag, arbitruVerdict,
-  moviBudgetState, fetchMoviBoard, arbitrate, MOVI_MONTH_BRAKE };
+  moviBudgetState, fetchMoviBoard, arbitrate, MOVI_MONTH_BRAKE,
+  dedupKeyFor, sentKvKey, sentMark, claimSent, releaseSent, sentForMatch, SENT_CACHE };
