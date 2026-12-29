@@ -7,7 +7,7 @@ crons = ["* * * * *"]
 
 [[kv_namespaces]]
 binding = "STATE"
-id = "INLOCUIESTE_CU_ID_UL_KV"
+id = "5f0323e526ef403ba361bd6b417ef8f5"
 
 # Secretele NU se pun aici. Se adauga in Cloudflare Dashboard > Settings >
 # Variables and Secrets, tip Secret:
