@@ -1,0 +1,14 @@
+name = "modul-live-bsd"
+main = "worker.js"
+compatibility_date = "2026-12-29"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[kv_namespaces]]
+binding = "STATE"
+id = "INLOCUIESTE_CU_ID_UL_KV"
+
+# Secretele NU se pun aici. Se adauga in Cloudflare Dashboard > Settings >
+# Variables and Secrets, tip Secret:
+#   BSD_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
